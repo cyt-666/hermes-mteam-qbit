@@ -1,6 +1,6 @@
 # M-Team + qBittorrent
 
-Hermes 原生插件，支持搜索馒头资源、查看详情，并将明确选择的种子提交到 qBittorrent。当前版本：**0.7.0**。
+Hermes 原生插件，支持搜索馒头资源、查看详情，并将明确选择的种子提交到 qBittorrent。当前版本：**0.7.1**。
 
 站点、下载器、凭据和默认保存路径均通过 Hermes Web Dashboard 配置。插件内附 Skill，无需单独安装。
 
@@ -42,7 +42,7 @@ Hermes 原生插件，支持搜索馒头资源、查看详情，并将明确选�
 ├── dashboard/
 │   ├── manifest.json
 │   ├── plugin_api.py
-│   └── dist/index-0.7.0.js
+│   └── dist/index-0.7.1.js
 └── skills/mteam-qbit/SKILL.md
 ```
 
@@ -159,11 +159,14 @@ Dashboard 可独立管理时，只需重启相应进程，不要求重启整个�
 | `pt_destinations` | 查看默认保存路径 |
 | `pt_prepare_download` | resource_id 与可选 save_path，生成请求摘要和 request_id |
 | `pt_add_download` | request_id 与 user_confirmed，提交已获授权的请求 |
+| `pt_retry_download` | 按原 request_id 手动重试未确认的提交；先核对 qB，再申请新链接 |
 | `pt_download_status` | 查询准备/提交请求状态 |
 | `pt_delete_download` | 精确 hash 删除单个任务，默认保留文件；删除文件需单独明确确认 |
 | `pt_list_downloads` | 分页浏览 qBittorrent 全部任务，page 默认 1，limit 默认 20、最大 100 |
 
 `present` 表示任务已可见，不表示文件下载完成；`submitted_not_yet_visible` 表示已应答但尚未查到任务；`unknown` 表示结果不确定，应先在 qBittorrent 核对，不能自动重投。`resource_already_submitted` 返回原 request_id，应查询原请求；`failed_before_submission` 表示尚未尝试向下载器提交，可重新准备。
+
+手动重试时，可对 Hermes 说“重试刚才那个未确认的下载”。插件先在 qBittorrent 按原请求和资源检查已有任务；查到就保留，不重复提交。查不到且你明确授权重试时，才向馒头重新申请有时效的新链接，按原路径、类别和暂停设置提交，并返回新 request_id。旧记录保留为 superseded，不需要清数据库。若无法核对 qB，则不重投。列表为空并不能证明下载器没有仍在处理的旧请求，所以不后台自动重试。
 
 URL 提交是异步操作：下载器接收请求不代表已获取种子或开始下载，应通过任务标签继续查询。签名链接在提交时生成，不持久化到插件数据库；链接失效或下载器网络失败时，不会自动刷新链接重投。已提交或结果不确定的同资源请求会阻止再次提交，需先人工核对下载器。此保护也会阻止删除下载器任务后自动重加同一资源；当前没有清除该提交记录的工具，不要直接删除数据库绕过保护。
 
@@ -208,14 +211,14 @@ hermes plugins disable mteam-qbit
 
 ```sh
 python -m unittest discover -s tests -v
-node --check dashboard/dist/index-0.7.0.js
+node --check dashboard/dist/index-0.7.1.js
 # 可选前端 DOM 模拟测试
 cd tests/ui && npm install --ignore-scripts && npm test
 ```
 
 API 测试使用 fastapi/httpx；隔离 HTTPS 集成测试需要 openssl。前端测试依赖位于 `tests/ui/package.json`。
 
-当前版本通过 89 项 Python 测试及 JavaScript 语法检查。测试覆盖本机隔离 HTTPS 模拟服务、Cookie 隔离、URL 提交、异步标签查询、分页列表、两种删除模式和错误诊断；删除测试仅针对模拟服务。模拟服务不是实际 M-Team 或 qBittorrent，不能替代真实环境端到端验证。
+当前版本通过 94 项 Python 测试及 JavaScript 语法检查。测试覆盖本机隔离 HTTPS 模拟服务、Cookie 隔离、URL 提交、异步标签查询、分页列表、两种删除模式和错误诊断；删除测试仅针对模拟服务。模拟服务不是实际 M-Team 或 qBittorrent，不能替代真实环境端到端验证。
 
 `.gitignore` 排除配置、env、SQLite、种子和缓存，不能清理已提交到历史的秘密。项目当前未指定开源许可证。
 

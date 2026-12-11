@@ -65,6 +65,90 @@ class Tests(unittest.TestCase):
         self.q.tasks=[{'hash':'a'*40,'save_path':'/downloads/movies'}]
         self.assertEqual(self.app.status(rid)['state'],'present')
 
+    def test_manual_retry_fetches_fresh_link_and_keeps_destination(self):
+        with patch.object(self.app.mt, 'download_url', side_effect=[
+                'https://files.test/dl?token=OLD', 'https://files.test/dl?token=NEW']) as fetch:
+            self.app.cfg['start_paused'] = True
+            old = self.app.prepare('123', '/original')['request_id']
+            with patch.object(self.q, 'add_url', lambda *args: self.q.calls.append(args)):
+                self.assertEqual(self.app.submit(old, True)['state'], 'submitted_not_yet_visible')
+            self.app.cfg['default_save_path'] = '/changed'
+            self.app.cfg['category'] = 'changed'
+            self.app.db.execute('UPDATE requests SET created=0 WHERE id=?', (old,))
+            self.app.db.commit()
+            with self.assertRaises(PluginError):
+                self.app.retry(old)
+            self.assertEqual(fetch.call_count, 1)
+            result = self.app.retry(old, True)
+            self.assertEqual(result['state'], 'present')
+            self.assertNotEqual(result['request_id'], old)
+            self.assertEqual(self.app.status(result['request_id'])['state'], 'present')
+            self.assertEqual(self.app.retry(old, True)['state'], 'superseded')
+            self.assertEqual(self.app.status(old)['state'], 'superseded')
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(self.q.calls[1], ('https://files.test/dl?token=NEW', '/original', 'hermes', True))
+            self.assertEqual(len(self.q.calls), 2)
+            self.assertNotIn(b'token=', Path(self.cfg['state_path']).read_bytes())
+
+    def test_manual_retry_does_not_resubmit_existing_or_unverifiable_tasks(self):
+        old = self.prepared()
+        self.app.submit(old, True)
+        with patch.object(self.app.mt, 'download_url') as fetch:
+            self.assertEqual(self.app.retry(old, True)['state'], 'present')
+            with patch.object(self.q, 'info_tag', side_effect=StageError('qbit_task_lookup')):
+                with self.assertRaises(StageError):
+                    self.app.retry(old, True)
+            fetch.assert_not_called()
+        self.assertEqual(self.app.status(old)['state'], 'present')
+        self.assertEqual(len(self.q.calls), 1)
+
+    def test_manual_retry_preserves_previous_attempt_if_link_creation_fails(self):
+        old = self.prepared()
+        with patch.object(self.q, 'add_url', lambda *args: None):
+            self.app.submit(old, True)
+        with patch.object(self.app.mt, 'download_url', side_effect=StageError('mteam_download_link', 403)):
+            with self.assertRaises(StageError):
+                self.app.retry(old, True)
+        self.assertEqual(self.app.row(old)['state'], 'submitted')
+        self.assertEqual(self.app.retry(old, True)['state'], 'present')
+
+    def test_concurrent_retry_of_same_request_only_submits_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        old = self.prepared()
+        with patch.object(self.q, 'add_url', lambda *args: None):
+            self.app.submit(old, True)
+        barrier = Barrier(2, timeout=5)
+        real_lookup = self.q.info_tag
+        def lookup(tag):
+            if tag == 'mteam-qbit-' + old:
+                barrier.wait()
+                return []
+            return real_lookup(tag)
+        def retry():
+            app = App(self.cfg, MT(), self.q)
+            try:
+                return app.retry(old, True)['state']
+            finally:
+                app.db.close()
+        with patch.object(self.q, 'info_tag', lookup):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                attempts = [pool.submit(retry) for _ in range(2)]
+                self.assertEqual({future.result() for future in attempts}, {'present', 'busy'})
+        self.assertEqual(len(self.q.calls), 1)
+
+    def test_manual_retry_returns_new_id_after_uncertain_post(self):
+        old = self.prepared()
+        self.q.fail = True
+        with self.assertRaises(StageError):
+            self.app.submit(old, True)
+        out = self.app.retry(old, True)
+        self.assertEqual(out['state'], 'unknown')
+        self.assertNotEqual(out['request_id'], old)
+        self.assertEqual(self.app.status(out['request_id'])['state'], 'unknown')
+        self.assertEqual(self.app.retry(old, True)['state'], 'superseded')
+        self.assertEqual(len(self.q.calls), 2)
+
     def test_url_generation_failure_safe_to_reprepare(self):
         with patch.object(self.app.mt,'download_url',side_effect=StageError('mteam_download_link',403)):
             rid=self.prepared()
@@ -566,7 +650,7 @@ class Tests(unittest.TestCase):
             def register_command(self,**kwargs):self.command=kwargs
             def dispatch_tool(self,*args,**kwargs):return "{}"
         ctx=Context();plugin.register(ctx)
-        self.assertEqual(len(ctx.tools),9)
+        self.assertEqual(len(ctx.tools),10)
         self.assertTrue(ctx.skill["path"].is_file())
         self.assertTrue(all(callable(x['handler']) for x in ctx.tools))
         schema=next(x['schema'] for x in ctx.tools if x['name']=='pt_prepare_download')

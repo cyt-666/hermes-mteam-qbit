@@ -642,22 +642,70 @@ class App:
         if previous:
             self.db.rollback()
             return {'state': 'resource_already_submitted', 'request_id': previous['id'],
-                    'note': 'Use the original request to check status. No second submission was sent.'}
+                    'note': 'Check the original request. If still absent, retry it only when the user explicitly asks.'}
         count = self.db.execute("UPDATE requests SET state='submitting' WHERE id=? AND state='approved'", (request_id,)).rowcount
         self.db.commit()
         if not count:
             return {'state': 'busy', 'note': 'Another call already consumed approval.'}
+        return self._send_reserved(row, request_id)
+
+    def retry(self, request_id, user_confirmed=False):
+        if user_confirmed is not True:
+            raise PluginError('Explicit user confirmation is required to retry this request.')
+        row = self.row(request_id)
+        if row['state'] == 'superseded':
+            return {'state': 'superseded', 'request_id': request_id,
+                    'note': 'This attempt was replaced. Check the newer request; no retry sent.'}
+        if row['state'] not in ('submitted', 'unknown'):
+            raise PluginError('Only submitted or uncertain requests can be retried; an active submission cannot.')
+        self.qb.login()
+        existing = self.qb.info(row['hash']) if row['hash'] else []
+        if not existing:
+            existing = self.qb.info_tag('mteam-qbit-' + request_id)
+        if existing:
+            return {'state': 'present', 'request_id': request_id, 'tasks': existing,
+                    'note': 'Existing task preserved. No new link was requested.'}
+
+        # Atomically replace exactly one attempt. Replaying its request ID cannot submit again.
+        # Keep the old row for history and preserve its options even after the original TTL.
+        save_path(row['path'])
+        new_id = secrets.token_hex(16)
+        self.db.execute('BEGIN IMMEDIATE')
+        with self.db:
+            count = self.db.execute(
+                "UPDATE requests SET state='superseded' WHERE id=? AND state=?",
+                (request_id, row['state'])).rowcount
+            if not count:
+                return {'state': 'busy', 'request_id': request_id,
+                        'note': 'The original request changed; no retry sent.'}
+            self.db.execute('INSERT INTO requests VALUES (?,?,?,?,?,?,?,?,?,?)',
+                            (new_id, row['rid'], row['title'], row['destination'], row['path'],
+                             time.time(), 'submitting', None, row['paused'], row['category']))
+        try:
+            return self._send_reserved(row, new_id, previous=row)
+        except StageError as error:
+            if self.row(new_id)['state'] == 'failed_before_submission':
+                raise
+            return {'state': 'unknown', 'request_id': new_id, 'tasks': [],
+                    'diagnostics': error.diagnostics(),
+                    'note': 'Check this replacement request. Do not automatically retry.'}
+
+    def _send_reserved(self, row, request_id, previous=None):
         try:
             existing = self.qb.info_tag('mteam-qbit-r' + row['rid'])
             if existing:
                 digest = existing[0].get('hash')
                 digest = digest if isinstance(digest, str) and re.fullmatch('[a-f0-9]{40}', digest) else None
                 self.db.execute("UPDATE requests SET state='submitted',hash=? WHERE id=?", (digest, request_id)); self.db.commit()
-                return {'state': 'present', 'tasks': existing, 'note': 'Existing tagged task preserved; its save path was not changed.'}
+                return {'state': 'present', 'request_id': request_id, 'tasks': existing, 'note': 'Existing tagged task preserved; its save path was not changed.'}
             url = self.mt.download_url(row['rid'])
         except Exception:
             # No submission was attempted. A new preparation is safe; do not retain signed URL.
-            self.db.execute("UPDATE requests SET state='failed_before_submission' WHERE id=?", (request_id,)); self.db.commit()
+            with self.db:
+                self.db.execute("UPDATE requests SET state='failed_before_submission' WHERE id=?", (request_id,))
+                if previous is not None:
+                    self.db.execute("UPDATE requests SET state=? WHERE id=? AND state='superseded'",
+                                    (previous['state'], previous['id']))
             raise
         try:
             self.qb.add_url(url, row['path'], row['category'], bool(row['paused']), request_id, row['rid'])
@@ -674,8 +722,8 @@ class App:
         except Exception as error:
             raise StageError('qbit_task_lookup', getattr(error, 'http_status', None), uncertain=True,
                              reason=getattr(error, 'reason', 'unexpected_error')) from None
-        return {'state': 'present' if tasks else 'submitted_not_yet_visible', 'tasks': tasks,
-                'note': 'URL accepted is not download completion. Check this request status; do not resubmit.'}
+        return {'state': 'present' if tasks else 'submitted_not_yet_visible', 'request_id': request_id, 'tasks': tasks,
+                'note': 'URL accepted is not download completion. Check status; only retry when explicitly requested.'}
 
     def status(self, request_id):
         row = self.row(request_id)

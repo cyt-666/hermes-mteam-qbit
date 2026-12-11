@@ -12,6 +12,7 @@ TOOLS = {
     'pt_destinations': ('Show the default qBittorrent container save path. Calls may override it with any user-specified absolute POSIX path.', {}, []),
     'pt_prepare_download': ('Prepare a reviewable download request. Does not submit. Show the resource and destination to the user and obtain explicit confirmation. Only authorized content.', {'resource_id': {'type':'string'}, 'save_path': {'type':'string', 'description':'Optional absolute qBittorrent container path explicitly selected by the user. Omit to use the configured default.'}}, ['resource_id']),
     'pt_add_download': ('Submit the user-selected resource and destination only with explicit user confirmation. user_confirmed MUST reflect the user message, never your own decision. A present existing task is not moved or restarted.', {'request_id': {'type':'string'}, 'user_confirmed': {'type':'boolean'}}, ['request_id','user_confirmed']),
+    'pt_retry_download': ('Retry one submitted or uncertain request only when the user explicitly asks to retry that exact resource and original destination. Checks qBittorrent for an existing task; if absent, gets a fresh download URL and submits a replacement request once. Never automatically retry. Keep the returned request ID for status.', {'request_id': {'type':'string'}, 'user_confirmed': {'type':'boolean'}}, ['request_id','user_confirmed']),
     'pt_download_status': ('Check the status of a prepared/submitted request without resubmitting.', {'request_id': {'type':'string'}}, ['request_id'])
 }
 
@@ -36,6 +37,8 @@ def invoke(name, params):
             result = app.prepare(params['resource_id'],params.get('save_path'))
         elif name == 'pt_add_download':
             result = app.submit(params['request_id'], params.get('user_confirmed',False))
+        elif name == 'pt_retry_download':
+            result = app.retry(params['request_id'], params.get('user_confirmed',False))
         else:
             result = app.status(params['request_id'])
         return json.dumps({'ok':True,'result':result}, ensure_ascii=False)
