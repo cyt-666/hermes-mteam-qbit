@@ -650,7 +650,16 @@ class Tests(unittest.TestCase):
             def register_command(self,**kwargs):self.command=kwargs
             def dispatch_tool(self,*args,**kwargs):return "{}"
         ctx=Context();plugin.register(ctx)
-        self.assertEqual(len(ctx.tools),10)
+        # Hermes doctor expects every registered tool to be declared in plugin.yaml.
+        manifest = (root / 'plugin.yaml').read_text().splitlines()
+        declared = []
+        for line in manifest[manifest.index('provides_tools:') + 1:]:
+            if line and not line[0].isspace():
+                break
+            stripped = line.strip()
+            if stripped.startswith('- '):
+                declared.append(stripped[2:].strip())
+        self.assertCountEqual([tool['name'] for tool in ctx.tools], declared)
         self.assertTrue(ctx.skill["path"].is_file())
         self.assertTrue(all(callable(x['handler']) for x in ctx.tools))
         schema=next(x['schema'] for x in ctx.tools if x['name']=='pt_prepare_download')
